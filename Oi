@@ -1,0 +1,230 @@
+=== INÍCIO ===
+Você é um engenheiro sênior escrevendo Lua para o Delta Executor (Roblox, foco mobile/celular). Vou te dar a arquitetura de um painel modular chamado NOVA. Entregue o código completo de todos os arquivos, sem stubs, sem TODOs, sem "ajustar depois" — só arquivos executáveis.
+
+# Regras gerais
+
+- Comentários curtos em pt-BR, apenas para o que não é óbvio.
+- Cada arquivo é independente: assume que os anteriores já rodaram.
+- Estado compartilhado vive numa tabela global `getgenv().NOVA` com um único ponto de entrada `main.lua`.
+- Reexecutar `main.lua` recarrega limpo: chama `getgenv().NOVA_Unload()` (se existir), apaga `getgenv().NOVA`, e reconstrói.
+- Compatível com toque e mouse (checar `Enum.UserInputType.Touch` e `MouseButton1`).
+- Se `Drawing` existir no executor, usar; caso contrário, degradar silenciosamente.
+- Nada de `warn`/`print` poluindo a saída além do `print("NOVA UI loaded successfully!")` no final do `main.lua`.
+
+# Estrutura de arquivos
+
+Crie 12 arquivos dentro de uma pasta `NOVA/`:
+
+NOVA/
+├── main.lua
+├── config.lua
+├── utils.lua
+├── ui.lua
+├── components.lua
+├── aim.lua
+├── esp.lua
+├── fov.lua
+├── fps.lua
+├── render.lua
+├── navigation.lua
+├── loop.lua
+└── unload.lua
+
+# Ordem de execução no main.lua
+
+`config → utils → ui → components → aim → esp → fov → fps → render → navigation → loop → unload`
+
+`main.lua` deve:
+1. Chamar `getgenv().NOVA_Unload` se existir; setar `getgenv().NOVA = nil`.
+2. Fazer loop nessa ordem, lendo cada arquivo com `readfile("NOVA/<nome>.lua")`, compilando com `loadstring(src, "@" .. path)` e executando com `pcall`. Em erro, abortar com mensagem clara indicando qual arquivo falhou.
+3. No final, `print("NOVA UI loaded successfully!")`.
+
+# config.lua
+
+Define `getgenv().NOVA`. Popula:
+
+- `NOVA.State`: tabela com defaults. Chaves obrigatórias:
+  - Aim: `silentAim=false, teamCheck=false, wallCheck=false, targetPart="Head", aimPriority="Center", targetLock=12, predictive=false`
+  - ESP: `playerEsp=false, nameEsp=false, boxEsp=false, healthEsp=false, distanceEsp=false, tracerEsp=false`
+  - FOV: `showFov=true, fovSize=300, fovTransparency=50, fovColor="Purple"`
+  - FPS: `fpsCounter=true, perfGraph=false, frameTime=false, fpsPosition="Top Left"`
+  - Settings: `compact=false, floatingButton=true, theme="Purple Dark"`
+- `NOVA.Theme`: paleta (Background, Panel, Button, Purple, White, Muted, Green) — tema roxo escuro.
+- `NOVA.ThemePresets`: 3 temas — `"Purple Dark"`, `"Blue Dark"`, `"Red Dark"`, cada um com as mesmas chaves.
+- `NOVA.FOV_COLORS`: mapa `Purple/White/Red/Blue/Green` → `Color3`.
+
+# utils.lua
+
+Helpers no namespace `NOVA`:
+- `NOVA.conns = {}` — lista global de conexões a limpar no unload.
+- `NOVA.track(conn)` — empilha e retorna.
+- `NOVA.Create(class, props, parent)` — cria instância e aplica tabela.
+- `NOVA.Round(obj, radius)` — adiciona UICorner.
+
+# ui.lua
+
+Constrói a casca visual. Todos os elementos expostos em `NOVA.*` para os outros arquivos consumirem.
+
+Parent do `ScreenGui` "NOVA_Mobile_UI": tentar `gethui()`, senão `CoreGui`, senão `PlayerGui`. `ResetOnSpawn=false`, `IgnoreGuiInset=true`, `ZIndexBehavior=Sibling`.
+
+- `Main`: Frame 360×420 (largura limitada a `Camera.ViewportSize.X - 25`), centralizado no topo, cor `Theme.Background`, canto 13, `UIStroke` roxo fino.
+- `Header`: 50px de altura, `Theme.Panel`. Contém título `"NOVA  /  PANEL"` à esquerda, botões `Minimize ("—")` e `Close ("×")` à direita. Header arrasta a janela com toque/mouse.
+- `Sidebar`: 82px de largura, `Theme.Panel`, com `UIListLayout` vertical.
+- `Content`: ScrollingFrame à direita, sem fundo, `AutomaticCanvasSize=Y`, `UIListLayout` com padding 9.
+- `fpsFrame`: painel persistente fora do `Main`, 120×54, `Theme.Panel`, com `UIStroke` roxo. Filhos:
+  - `fpsLabel` — texto grande roxo ("60 FPS")
+  - `ftLabel` — texto cinza ("16.7 ms")
+  - `perfBar` — barra 4px verde
+- `Bubble`: botão flutuante 53×53, círculo, texto "N", inicialmente invisível.
+
+Comportamento:
+- `Minimize` esconde `Main` e mostra `Bubble` (só se `State.floatingButton`).
+- `Bubble.Activated` faz o inverso.
+- `Close` destrói o `ScreenGui`.
+- Expõe `NOVA.positionFps(pos)`, `NOVA.applyCompact()`, `NOVA.applyFloating()`, `NOVA.applyTheme(name)`.
+  - `applyTheme` mapeia cores antigas → novas em todos os descendentes (`Frame`, `TextButton`, `ScrollingFrame`, `TextLabel`, `UIStroke`).
+
+# components.lua
+
+Componentes que escrevem direto em `NOVA.State`:
+
+- `NOVA.ClearContent()` — limpa `Content` preservando `UIListLayout`.
+- `NOVA.Label(text, size, color, height)` — TextLabel à esquerda.
+- `NOVA.Toggle(name, key, onChange)` — linha 39px, `Theme.Panel`, botão ON/OFF 42×23 à direita. Clicar inverte `State[key]` e atualiza cor/texto. Chama `onChange(state)` se passado.
+- `NOVA.Slider(name, key, min, max, onChange)` — label com valor atual + barra 9px de altura. Arrastar com toque/mouse atualiza `State[key]`, o preenchimento, o knob e o texto. Chama `onChange(valor)`.
+- `NOVA.Dropdown(name, key, options, onChange)` — label + botão que cicla pelas opções ao clicar. Escreve `State[key]` e chama `onChange(valor)`.
+
+Todos os listeners de `UIS.InputChanged` / `InputEnded` passam por `NOVA.track()`.
+
+# aim.lua
+
+Silent aim. É o módulo mais importante — implemente com cuidado.
+
+Chaves que lê de `State`: `silentAim, teamCheck, wallCheck, targetPart, aimPriority, targetLock, predictive, fovSize`.
+
+Estado interno:
+- `target` — BasePart atual.
+- `aimPosition` — Vector3 da posição de mira (já predita).
+- `targetUntil` — frame em que o lock expira.
+- `frame` — contador.
+- `internalCall` — boolean; true quando o próprio script está fazendo raycast, para não recursivar nos hooks.
+- `visibilityCache` — `{[part] = {ts, visible}}`, TTL 100ms.
+
+Funções:
+- `isDeadCharacter(char)` — true se: sem Humanoid, `Health <= 0`, tiver `ForceField`, ou `GetAttribute("Dead"/"dead"/"IsDead") == true`.
+- `getAimPart(char)` — tenta `State.targetPart`, cai para `HumanoidRootPart`, cai para `Head`. Descarta partes com `Transparency >= 0.95`.
+- `isVisible(part)` — se `State.wallCheck == false`, retorna true. Senão usa `Workspace:Raycast` com `RaycastParams` (FilterType `Exclude`, filtra `player.Character` e `part.Parent`). Setar `internalCall=true` antes do raycast e `false` depois. Cache 100ms.
+- `predictedPosition(part)` — se `State.predictive`, `part.Position + part.AssemblyLinearVelocity * 0.08`.
+- `scoreCandidate(part, center, camera)` — retorna nil se fora da tela (`onScreen` falso, `pos.Z <= 0`), fora do FOV (`screenDist > State.fovSize`), ou não visível. Senão retorna score conforme `State.aimPriority`:
+  - `"Center"` → distância em pixels do centro do viewport.
+  - `"Distance"` → distância em studs da câmera.
+  - `"Health"` → `Humanoid.Health`.
+- `candidates()` — itera `Players:GetPlayers()`, exclui `LocalPlayer`, exclui mortos via `isDeadCharacter`, respeita `State.teamCheck`, retorna lista de BasePart.
+- `pickTarget()` — se `target` ainda existe e `targetUntil > frame`, e `scoreCandidate(target)` ainda retorna score, mantém. Senão escolhe o menor score entre os candidatos e seta `targetUntil = frame + State.targetLock`.
+
+Hooks (criar dentro do módulo, guardar referências antigas para restaurar):
+
+1. `__index` em `game`:
+   - Se `self == mouse` e `State.silentAim` e `aimPosition` existir:
+     - `Hit` → `CFrame.new(aimPosition)`
+     - `Target` → `target`
+     - `UnitRay` → `Ray.new(camera.CFrame.Position, (aimPosition - camera.CFrame.Position).Unit)`
+     - `Origin` → `camera.CFrame`
+   - Senão, cair para o index original.
+
+2. `__namecall` em `game`:
+   - Se `internalCall == false` e `State.silentAim` e `aimPosition` existir:
+     - Se método for `ScreenPointToRay` ou `ViewportPointToRay` e `self == Workspace.CurrentCamera`, retornar `Ray.new(origin, (aimPosition - origin).Unit)`.
+   - Senão, namecall original.
+
+API exposta:
+- `NOVA.aim.update()` — incrementa `frame`, se `State.silentAim`: chama `pickTarget`, atualiza `aimPosition = predictedPosition(t)` (ou `nil` se sem alvo). Se não está ativo, zera tudo. A cada 120 frames, limpa `visibilityCache` de partes mortas.
+- `NOVA.aim.cleanup()` — restaura os dois hooks, zera estado.
+
+# esp.lua
+
+ESP com 6 camadas independentes controladas por `State`.
+
+- `EspCache[player]` — tabela por jogador.
+- `espEnsure(plr)` — cria/recria os elementos do jogador quando o `Character` mudar ou o alvo sumir. Componentes:
+  - `Highlight` no Character (`FillColor = Theme.Purple`, `FillTransparency = 0.7`, `OutlineColor = Theme.Purple`).
+  - `BillboardGui` no Head (180×66, `StudsOffsetWorldSpace = (0, 2.6, 0)`, `AlwaysOnTop = true`). Contém:
+    - `nameLabel` (topo, negrito, 12px).
+    - `distLabel` (abaixo do nome, 10px).
+    - `hpBg` Frame 60% de largura, 5px, com `healthBar` interno verde.
+  - Se `Drawing` disponível: `box` (Square) e `tracer` (Line).
+- `espUpdate()` — chamado a cada frame:
+  - `anyEsp = OR de todos os toggles`. Se falso, limpa tudo.
+  - Para cada jogador: garante `espEnsure`, atualiza visibilidades:
+    - `Highlight.Enabled = State.playerEsp`.
+    - `Billboard.Enabled = nameEsp OR distanceEsp OR healthEsp`. Cada sub-elemento visível conforme seu toggle.
+    - Distância: `(camera.CFrame.Position - hrp.Position).Magnitude` em metros.
+    - Health bar: `Size = UDim2.new(hum.Health/hum.MaxHealth, 0, 1, 0)`, cor interpola de vermelho → verde.
+    - Box: projeta `head + (0,0.7,0)` e `hrp - (0,3,0)` na tela; se ambos onScreen, desenha um Square com largura = altura × 0.5.
+    - Tracer: linha do `(viewport.X/2, viewport.Y)` até a cabeça projetada.
+- `PlayerRemoving` → `espCleanup(plr)`.
+- `NOVA.esp.update()` e `NOVA.esp.cleanup()`.
+
+# fov.lua
+
+- Cria `Drawing.new("Circle")` se `Drawing` existir. Thickness 1, não preenchido, 60 lados.
+- `NOVA.fov.update()` — se `State.showFov`, posiciona no centro do viewport, raio `State.fovSize`, cor `NOVA.FOV_COLORS[State.fovColor]`, `Transparency = 1 - State.fovTransparency/100`. Senão `Visible = false`.
+- `NOVA.fov.cleanup()` — `Remove()` no círculo.
+
+# fps.lua
+
+- Estado interno: `frames, accum, currentFps = 0, 0, 60`.
+- `NOVA.fps.update(dt)`:
+  - `frames += 1`, `accum += dt`.
+  - A cada 0.5s: `currentFps = floor(frames/accum + 0.5)`, resetar contadores.
+  - `NOVA.fpsLabel.Text = currentFps .. " FPS"`.
+  - `NOVA.ftLabel.Text = string.format("%.1f ms", dt*1000)`.
+  - `NOVA.fpsFrame.Visible = State.fpsCounter`.
+  - `NOVA.ftLabel.Visible = State.frameTime`.
+  - `NOVA.perfBar.Visible = State.perfGraph`. Se visível: largura = `clamp(currentFps/120, 0, 1)`, cor: verde se ≥45, amarelo se ≥25, vermelho caso contrário.
+
+# render.lua
+
+`NOVA.render(category)` — limpa `Content`, popula conforme categoria:
+
+- Aim: label "AIM SETTINGS" roxo 14. Toggles: `Silent Aim`, `Team Check`, `Wall Check`, `Predictive`. Dropdowns: `TARGET PART` (Head/HumanoidRootPart/UpperTorso), `PRIORITY` (Center/Distance/Health). Slider: `Target Lock` 0–60.
+- ESP: label "ESP SETTINGS". 6 toggles: Player/Name/Box/Health/Distance/Tracer.
+- FOV: label "FOV SETTINGS". Toggle `Show FOV Circle`. Sliders: `FOV Size` 50–800, `Transparency` 0–100. Dropdown `FOV COLOR`.
+- FPS: label "FPS MONITOR". Toggles: `FPS Counter`, `Performance Graph`, `Frame Time`. Label "COUNTER POSITION". Dropdown `Position` com callback `NOVA.positionFps`. Preview Frame com "60 FPS" grande + "VISUAL PREVIEW".
+- Settings: label "INTERFACE SETTINGS". Toggles: `Compact Interface` (chama `applyCompact`), `Floating Button` (chama `applyFloating`). Dropdown `THEME` (chama `applyTheme`). Label final "NOVA UI MOBILE EDITION".
+
+Ao final de cada render, `Content.CanvasPosition = Vector2.new(0,0)`.
+
+# navigation.lua
+
+Categorias: `{"AIM","Aim"}, {"ESP","ESP"}, {"FOV","FOV"}, {"FPS","FPS"}, {"SET","Settings"}`.
+
+Para cada uma, criar TextButton 48px de altura, largura `Sidebar - 12`, arredondado. Ao `Activated`: desmarca o anterior (volta para `Theme.Button`), marca o atual (cor `85,61,130`), chama `NOVA.render(categoria)`.
+
+Primeiro botão marcado por padrão. Chamar `NOVA.render("Aim")` no fim.
+
+# loop.lua
+
+`RunService.RenderStepped:Connect` chamando, nessa ordem:
+1. `NOVA.aim.update()`
+2. `NOVA.fov.update()`
+3. `NOVA.fps.update(dt)`
+4. `NOVA.esp.update()`
+
+Guardar em `NOVA.loopConn`.
+
+# unload.lua
+
+`function NOVA.unload()`:
+1. Desconecta `NOVA.loopConn`.
+2. Percorre `NOVA.conns` e desconecta com pcall.
+3. Chama `NOVA.aim.cleanup()`, `NOVA.esp.cleanup()`, `NOVA.fov.cleanup()`.
+4. Destrói `NOVA.gui`.
+5. Zera `getgenv().NOVA_Unload` e `getgenv().NOVA`.
+
+Expor como `getgenv().NOVA_Unload = NOVA.unload`.
+
+# Entrega
+
+Entregue todos os 12 arquivos em blocos de código separados, cada bloco começando com o comentário `-- NOVA/nome.lua` na primeira linha. Código completo, sem abreviar, sem `-- ...resto igual`. Se algo do meu pedido for ambíguo, escolha a opção mais útil e siga — não pare para perguntar.
+=== FIM ===
